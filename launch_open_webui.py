@@ -3,6 +3,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -10,17 +11,26 @@ import urllib.error
 import urllib.request
 
 CONFIG_PATH = "/content/qwen_config.json"
-VLLM_HEALTH_URL = "http://127.0.0.1:8000/health"
+MODEL_HEALTH_URL = "http://127.0.0.1:8000/health"
 WEBUI_VENV = "/content/openwebui-venv"
 WEBUI_PYTHON = f"{WEBUI_VENV}/bin/python"
 WEBUI_BIN = f"{WEBUI_VENV}/bin/open-webui"
 WEBUI_DATA_DIR = "/content/open-webui-data"
 WEBUI_LOG_PATH = "/content/openwebui.log"
-WEBUI_HEALTH_URL = "http://127.0.0.1:8080/health"
-WEBUI_ROOT_URL = "http://127.0.0.1:8080/"
 CLOUDFLARED_PATH = "/usr/local/bin/cloudflared"
 CLOUDFLARED_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 CF_WEBUI_LOG_PATH = "/content/cloudflared_webui.log"
+
+
+def pick_free_port(preferred: int = 3000) -> int:
+    for candidate in (preferred, 3001, 7861, 8081, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", candidate))
+                return s.getsockname()[1]
+            except OSError:
+                continue
+    raise RuntimeError("Boş yerel port bulunamadı.")
 
 
 def tail_log(path: str, n: int = 60) -> str:
@@ -54,9 +64,9 @@ def main() -> None:
             "Önce defterin 1. ve 3. hücrelerini çalıştırın (/content/qwen_config.json bulunamadı)."
         )
 
-    if not check_url_ok(VLLM_HEALTH_URL, timeout=5):
+    if not check_url_ok(MODEL_HEALTH_URL, timeout=5):
         raise RuntimeError(
-            "vLLM sunucusu çalışmıyor (http://127.0.0.1:8000/health yanıt vermedi). "
+            "Model sunucusu (port 8000) çalışmıyor (http://127.0.0.1:8000/health yanıt vermedi). "
             "Önce 3. hücreyi çalıştırıp hazır olmasını bekleyin."
         )
 
@@ -113,9 +123,16 @@ def main() -> None:
         urllib.request.urlretrieve(CLOUDFLARED_URL, CLOUDFLARED_PATH)
         os.chmod(CLOUDFLARED_PATH, 0o755)
 
-    # Sadece eski Open WebUI ve port-8080 tünelini durdur; vLLM ve port-8000 API'ye dokunma
+    webui_port = pick_free_port(3000)
+    webui_health_url = f"http://127.0.0.1:{webui_port}/health"
+    webui_root_url = f"http://127.0.0.1:{webui_port}/"
+
+    # Sadece eski Open WebUI ve WebUI tünelini durdur; model sunucusu ve port-8000 API'ye dokunma
     subprocess.run(["pkill", "-f", "open-webui serve"], check=False)
+    time.sleep(1)
+    subprocess.run(["pkill", "-9", "-f", "open-webui serve"], check=False)
     subprocess.run(["pkill", "-f", "cloudflared tunnel --url http://127.0.0.1:8080"], check=False)
+    subprocess.run(["pkill", "-f", f"cloudflared tunnel --url http://127.0.0.1:{webui_port}"], check=False)
     time.sleep(2)
 
     os.makedirs(WEBUI_DATA_DIR, mode=0o700, exist_ok=True)
@@ -147,10 +164,10 @@ def main() -> None:
         }
     )
 
-    print("Open WebUI sunucusu başlatılıyor (port 8080)...", flush=True)
+    print(f"Open WebUI sunucusu başlatılıyor (port {webui_port}, CPU-only)...", flush=True)
     log_file = open(WEBUI_LOG_PATH, "w", encoding="utf-8")
     proc = subprocess.Popen(
-        [WEBUI_BIN, "serve", "--host", "127.0.0.1", "--port", "8080"],
+        [WEBUI_BIN, "serve", "--host", "127.0.0.1", "--port", str(webui_port)],
         cwd=WEBUI_DATA_DIR,
         stdin=subprocess.DEVNULL,
         stdout=log_file,
@@ -170,7 +187,16 @@ def main() -> None:
             print(tail_log(WEBUI_LOG_PATH, 60), flush=True)
             raise RuntimeError(f"Open WebUI çıkış kodu: {proc.returncode}")
 
-        if check_url_ok(WEBUI_HEALTH_URL, timeout=3) or check_url_ok(WEBUI_ROOT_URL, timeout=3):
+        if os.path.exists(WEBUI_LOG_PATH):
+            with open(WEBUI_LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+                log_text = f.read()
+            if "[Errno 98]" in log_text or "Application startup failed" in log_text:
+                proc.kill()
+                print("=== Open WebUI başlatma hatası (son 60 satır) ===", flush=True)
+                print(tail_log(WEBUI_LOG_PATH, 60), flush=True)
+                raise RuntimeError("Open WebUI port/başlatma hatası verdi.")
+
+        if check_url_ok(webui_health_url, timeout=3) or check_url_ok(webui_root_url, timeout=3):
             ready = True
             break
 
@@ -188,10 +214,10 @@ def main() -> None:
         print(tail_log(WEBUI_LOG_PATH, 60), flush=True)
         raise RuntimeError("Open WebUI 240 saniye içinde hazır olmadı.")
 
-    print("Cloudflare HTTPS tüneli açılıyor (port 8080)...", flush=True)
+    print(f"Cloudflare HTTPS tüneli açılıyor (port {webui_port})...", flush=True)
     cf_log = open(CF_WEBUI_LOG_PATH, "w", encoding="utf-8")
     subprocess.Popen(
-        [CLOUDFLARED_PATH, "tunnel", "--url", "http://127.0.0.1:8080", "--no-autoupdate"],
+        [CLOUDFLARED_PATH, "tunnel", "--url", f"http://127.0.0.1:{webui_port}", "--no-autoupdate"],
         stdin=subprocess.DEVNULL,
         stdout=cf_log,
         stderr=subprocess.STDOUT,
